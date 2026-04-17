@@ -29,6 +29,9 @@ import { withStatics } from "@/util/schema"
 
 import * as ProviderTransform from "./transform"
 import { ModelID, ProviderID } from "./schema"
+import { claudeAcpProviderInfo, CLAUDE_ACP_NPM } from "./claude-acp/builtin"
+import { createClaudeAcp } from "./claude-acp"
+import { readModelCache as readClaudeAcpModelCache } from "./claude-acp/subprocess"
 
 const log = Log.create({ service: "provider" })
 
@@ -115,6 +118,7 @@ const BUNDLED_PROVIDERS: Record<string, () => Promise<(opts: any) => BundledSDK>
   "gitlab-ai-provider": () => import("gitlab-ai-provider").then((m) => m.createGitLab),
   "@ai-sdk/github-copilot": () => import("./sdk/copilot").then((m) => m.createOpenaiCompatible),
   "venice-ai-sdk-provider": () => import("venice-ai-sdk-provider").then((m) => m.createVenice),
+  [CLAUDE_ACP_NPM]: () => Promise.resolve(createClaudeAcp),
 }
 
 type CustomModelLoader = (sdk: any, modelID: string, options?: Record<string, any>) => Promise<any>
@@ -806,6 +810,20 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
         },
       }),
+    "claude-acp": Effect.fnUntraced(function* (input: Info) {
+      // The claude-agent-acp subprocess owns its own Claude Max OAuth token
+      // (stored under ~/.claude by the Claude Agent SDK). Autoload only after
+      // the user has recorded an auth entry via `opencode auth login claude-acp`.
+      const auth = yield* dep.auth(input.id)
+      const delegated = auth?.type === "oauth" || auth?.type === "api"
+      return {
+        autoload: delegated,
+        options: {},
+        async getModel(sdk: any, modelID: string) {
+          return sdk.languageModel(modelID)
+        },
+      }
+    }),
   }
 }
 
@@ -1065,6 +1083,11 @@ const layer: Layer.Layer<
         const cfg = yield* config.get()
         const modelsDev = yield* Effect.promise(() => ModelsDev.get())
         const database = mapValues(modelsDev, fromModelsDevProvider)
+
+        // Inject built-in providers that are not in models.dev
+        const cachedClaudeAcpModels = yield* Effect.promise(() => readClaudeAcpModelCache().catch(() => []))
+        const builtinClaudeAcp = claudeAcpProviderInfo(cachedClaudeAcpModels)
+        database[builtinClaudeAcp.id] = builtinClaudeAcp
 
         const providers: Record<ProviderID, Info> = {} as Record<ProviderID, Info>
         const languages = new Map<string, LanguageModelV3>()
