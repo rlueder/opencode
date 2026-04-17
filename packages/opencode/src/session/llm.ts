@@ -5,6 +5,8 @@ import * as Stream from "effect/Stream"
 import { streamText, wrapLanguageModel, type ModelMessage, type Tool, tool, jsonSchema } from "ai"
 import { mergeDeep, pipe } from "remeda"
 import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
+import { ClaudeAcpLanguageModel } from "@/provider/claude-acp"
+import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk"
 import { ProviderTransform } from "@/provider"
 import { Config } from "@/config"
 import { Instance } from "@/project/instance"
@@ -145,9 +147,11 @@ const live: Layer.Layer<
       }
 
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
+      const isClaudeAcp = language instanceof ClaudeAcpLanguageModel
+      const isAgentLevel = isWorkflow || isClaudeAcp
       const messages = isOpenaiOauth
         ? input.messages
-        : isWorkflow
+        : isAgentLevel
           ? input.messages
           : [
               ...system.map(
@@ -312,6 +316,65 @@ const live: Layer.Layer<
             unsub?.()
           }
         })
+      }
+
+      if (isClaudeAcp) {
+        const acpModel = language as ClaudeAcpLanguageModel
+        acpModel.sessionID = input.sessionID
+        acpModel.systemPrompt = system.join("\n")
+        // claude-agent-acp owns its tool set (Read/Bash/Edit/etc. via
+        // @anthropic-ai/claude-agent-sdk). We don't execute tools locally;
+        // instead we broker the subprocess's permission requests through
+        // opencode's Permission.Service so the user sees and approves them.
+        acpModel.toolExecutor = null
+        acpModel.sessionPreapprovedTools = []
+
+        const ruleset = Permission.merge(input.agent.permission ?? [], input.permission ?? [])
+        const bridgeAcp = yield* EffectBridge.make()
+
+        acpModel.approvalHandler = Instance.bind(
+          async (req: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+            const toolName = req.toolCall.title || req.toolCall.kind || "tool"
+            const rule = ruleset.findLast((r) => Wildcard.match(toolName, r.permission))
+
+            const pickOption = (prefix: "allow" | "reject") =>
+              req.options.find((o) => o.kind === `${prefix}_once`) ??
+              req.options.find((o) => o.kind === `${prefix}_always`) ??
+              req.options.find((o) => o.kind.startsWith(prefix))
+
+            if (rule && rule.action === "allow") {
+              const opt = pickOption("allow") ?? req.options[0]
+              return { outcome: { outcome: "selected", optionId: opt!.optionId } }
+            }
+            if (rule && rule.action === "deny") {
+              const opt = pickOption("reject") ?? req.options[0]
+              return { outcome: { outcome: "selected", optionId: opt!.optionId } }
+            }
+
+            const id = PermissionID.ascending()
+            return bridgeAcp
+              .promise(
+                perm.ask({
+                  id,
+                  sessionID: SessionID.make(input.sessionID),
+                  permission: "claude_acp_tool_approval",
+                  patterns: [toolName],
+                  metadata: { toolCall: req.toolCall },
+                  always: [toolName],
+                  ruleset: [],
+                }),
+              )
+              .then(() => {
+                const opt = pickOption("allow") ?? req.options[0]
+                return { outcome: { outcome: "selected" as const, optionId: opt!.optionId } }
+              })
+              .catch((err) => {
+                log.error("claude-acp approval error", { err: String(err) })
+                const opt = pickOption("reject") ?? req.options[0]
+                return { outcome: { outcome: "selected" as const, optionId: opt!.optionId } }
+              })
+          },
+        )
       }
 
       const tracer = cfg.experimental?.openTelemetry
