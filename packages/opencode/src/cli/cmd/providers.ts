@@ -385,6 +385,15 @@ export const ProvidersLoginCommand = cmd({
             value: x.id,
             hint: "plugin",
           })),
+          ...(disabled.has("claude-acp") || (enabled && !enabled.has("claude-acp"))
+            ? []
+            : [
+                {
+                  label: "Claude (ACP / Max subscription)",
+                  value: "claude-acp",
+                  hint: "uses Claude Code login",
+                },
+              ]),
         ]
 
         let provider: string
@@ -451,6 +460,72 @@ export const ProvidersLoginCommand = cmd({
 
         if (provider === "opencode") {
           prompts.log.info("Create an api key at https://opencode.ai/auth")
+        }
+
+        if (provider === "claude-acp") {
+          const { probeAuthMethods } = await import("../../provider/claude-acp/subprocess")
+          const spinner = prompts.spinner()
+          spinner.start("Probing claude-agent-acp for auth methods")
+          let probeResult: Awaited<ReturnType<typeof probeAuthMethods>>
+          try {
+            probeResult = await probeAuthMethods()
+          } catch (err) {
+            spinner.stop("Probe failed", 1)
+            prompts.log.error(err instanceof Error ? err.message : String(err))
+            prompts.outro("Done")
+            return
+          }
+          spinner.stop("Probed")
+
+          const candidates = probeResult.methods.filter((m) => m._meta?.["terminal-auth"] || m.args)
+          if (candidates.length === 0) {
+            prompts.log.warn("claude-agent-acp did not advertise any interactive auth methods.")
+            const proceed = await prompts.confirm({
+              message: "Record claude-acp as authorized anyway? (useful if you have already logged in via `claude`)",
+              initialValue: true,
+            })
+            if (prompts.isCancel(proceed) || !proceed) throw new UI.CancelledError()
+          } else {
+            const picked =
+              candidates.length === 1
+                ? candidates[0].id
+                : ((await prompts.select({
+                    message: "Pick an auth method",
+                    options: candidates.map((m) => ({
+                      value: m.id,
+                      label: m.name,
+                      hint: m.description ?? undefined,
+                    })),
+                  })) as string)
+            if (prompts.isCancel(picked)) throw new UI.CancelledError()
+            const method = candidates.find((m) => m.id === picked)!
+
+            const terminal = method._meta?.["terminal-auth"]
+            const command = terminal?.command ?? process.execPath
+            const args = terminal?.args ?? [probeResult.entrypoint, ...(method.args ?? [])]
+
+            prompts.log.info(`Running ${terminal?.label ?? method.name}...`)
+            const proc = Process.spawn([command, ...args], {
+              stdin: "inherit",
+              stdout: "inherit",
+              stderr: "inherit",
+            })
+            const code = await proc.exited
+            if (code !== 0) {
+              prompts.log.error(`auth command exited with code ${code}`)
+              prompts.outro("Done")
+              return
+            }
+          }
+
+          await put("claude-acp", {
+            type: "api",
+            key: "delegated",
+            metadata: { delegated: "claude-agent-acp" },
+          })
+          prompts.log.success("claude-acp authorized (delegated to claude-agent-acp)")
+          prompts.outro("Done")
+          return
         }
 
         if (provider === "vercel") {
